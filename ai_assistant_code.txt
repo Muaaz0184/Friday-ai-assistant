@@ -1,0 +1,502 @@
+#include <WiFi.h>
+#include <WiFiClientSecure.h>
+#include <Wire.h>
+#include <Adafruit_GFX.h>
+#include <Adafruit_SSD1306.h>
+#include <driver/i2s.h>
+#include <ArduinoJson.h>
+
+// ============================================================
+// WIFI
+// ============================================================
+
+const char* WIFI_SSID = "Mohammed muaaz";
+const char* WIFI_PASS = "7676167694";
+
+// ============================================================
+// GEMINI
+// ============================================================
+
+const char* GEMINI_API_KEY =
+  "AQ.Ab8RN6JWGvX3NbvII6gkC42CT_AsDOi0XPyuno67NOrKP4AcUw"; // Replace with your API key
+
+const char* GEMINI_MODEL =
+  "gemini-3.1-flash-lite";
+
+// ============================================================
+// ESP32 DEVKIT V1 PIN CONFIGURATION
+// ============================================================
+
+// Built-in BOOT button on ESP32 DevKit V1 (optional manual trigger)
+#define BOOT_BTN_PIN 0
+
+// Status LED (+ve to D2)
+#define LED_PIN 2
+
+// OLED (SDA -> D4, SCL -> D15)
+#define I2C_SDA 4
+#define I2C_SCL 15
+
+// ============================================================
+// INMP441 MICROPHONE (SCK -> D27, WS/MS -> D25, SD -> D32)
+// ============================================================
+
+#define MIC_I2S_PORT I2S_NUM_0
+
+#define MIC_SCK 27
+#define MIC_WS 25
+#define MIC_SD 32
+
+// ============================================================
+// MAX98357A SPEAKER (BCLK -> D14, LRC -> D27, DIN -> D33)
+// ============================================================
+
+#define SPK_I2S_PORT I2S_NUM_0
+
+#define SPK_BCLK 14
+#define SPK_LRC 27
+#define SPK_DIN 33
+
+// ============================================================
+// OLED
+// ============================================================
+
+#define SCREEN_WIDTH 128
+#define SCREEN_HEIGHT 64
+
+Adafruit_SSD1306 display(
+  SCREEN_WIDTH,
+  SCREEN_HEIGHT,
+  &Wire,
+  -1
+);
+
+// ============================================================
+// AUDIO & VOICE TRIGGER SETTINGS
+// ============================================================
+
+#define SAMPLE_RATE 16000
+#define RECORD_TIME_SEC 3
+#define AUDIO_BUFFER_SZ (SAMPLE_RATE * RECORD_TIME_SEC * sizeof(int16_t))
+
+// Adjust sensitivity: lower = more sensitive, higher = less sensitive
+#define VOICE_THRESHOLD 1200
+
+uint8_t* audioBuffer = nullptr;
+
+// ============================================================
+// OLED INITIALIZATION
+// ============================================================
+
+void initOLED() {
+  Wire.begin(I2C_SDA, I2C_SCL);
+
+  Serial.println("Starting OLED...");
+
+  if (!display.begin(SSD1306_SWITCHCAPVCC, 0x3C)) {
+    Serial.println("OLED initialization FAILED!");
+    while (true) {
+      delay(1000);
+    }
+  }
+
+  Serial.println("OLED initialized.");
+  display.clearDisplay();
+  display.setTextColor(SSD1306_WHITE);
+  display.display();
+}
+
+// ============================================================
+// SHOW FACE
+// ============================================================
+
+void showFace(const char* mood, const char* statusText) {
+  display.clearDisplay();
+
+  if (strcmp(mood, "idle") == 0) {
+    display.fillCircle(40, 24, 12, SSD1306_WHITE);
+    display.fillCircle(88, 24, 12, SSD1306_WHITE);
+  }
+  else if (strcmp(mood, "listening") == 0) {
+    display.fillCircle(40, 24, 16, SSD1306_WHITE);
+    display.fillCircle(88, 24, 16, SSD1306_WHITE);
+  }
+  else if (strcmp(mood, "thinking") == 0) {
+    display.fillRoundRect(30, 20, 24, 8, 3, SSD1306_WHITE);
+    display.fillRoundRect(74, 20, 24, 8, 3, SSD1306_WHITE);
+  }
+  else if (strcmp(mood, "speaking") == 0) {
+    display.fillCircle(40, 20, 10, SSD1306_WHITE);
+    display.fillCircle(88, 20, 10, SSD1306_WHITE);
+    display.fillRoundRect(50, 40, 28, 8, 4, SSD1306_WHITE);
+  }
+
+  display.setTextSize(1);
+  display.setCursor(5, 53);
+  display.print(statusText);
+  display.display();
+}
+
+// ============================================================
+// MICROPHONE SETUP
+// ============================================================
+
+void setupI2SMic() {
+  i2s_config_t config = {
+    .mode = (i2s_mode_t)(I2S_MODE_MASTER | I2S_MODE_RX),
+    .sample_rate = SAMPLE_RATE,
+    .bits_per_sample = I2S_BITS_PER_SAMPLE_16BIT,
+    // Use ONLY_RIGHT if INMP441 L/R is tied high; use ONLY_LEFT if L/R is tied to GND
+    .channel_format = I2S_CHANNEL_FMT_ONLY_RIGHT,
+    .communication_format = I2S_COMM_FORMAT_STAND_I2S,
+    .intr_alloc_flags = ESP_INTR_FLAG_LEVEL1,
+    .dma_buf_count = 4,
+    .dma_buf_len = 512,
+    .use_apll = false,
+    .tx_desc_auto_clear = false,
+    .fixed_mclk = 0
+  };
+
+  i2s_pin_config_t pins = {
+    .bck_io_num = MIC_SCK,
+    .ws_io_num = MIC_WS,
+    .data_out_num = I2S_PIN_NO_CHANGE,
+    .data_in_num = MIC_SD
+  };
+
+  if (i2s_driver_install(MIC_I2S_PORT, &config, 0, NULL) != ESP_OK) {
+    Serial.println("Microphone driver failed!");
+    return;
+  }
+
+  if (i2s_set_pin(MIC_I2S_PORT, &pins) != ESP_OK) {
+    Serial.println("Microphone pin setup failed!");
+    return;
+  }
+}
+
+// ============================================================
+// VOICE ACTIVITY DETECTION (REPLACES TOUCH SENSOR)
+// ============================================================
+
+bool waitForVoiceOrButton() {
+  setupI2SMic();
+
+  int16_t probeSamples[256];
+  size_t bytesRead = 0;
+  bool triggered = false;
+
+  while (!triggered) {
+    // Check on-board BOOT button (active LOW)
+    if (digitalRead(BOOT_BTN_PIN) == LOW) {
+      Serial.println("BOOT button pressed!");
+      triggered = true;
+      break;
+    }
+
+    // Sample short audio window to detect voice
+    if (i2s_read(MIC_I2S_PORT, probeSamples, sizeof(probeSamples), &bytesRead, 50 / portTICK_PERIOD_MS) == ESP_OK && bytesRead > 0) {
+      int sampleCount = bytesRead / sizeof(int16_t);
+      int32_t peak = 0;
+
+      for (int i = 0; i < sampleCount; i++) {
+        int32_t amp = abs(probeSamples[i]);
+        if (amp > peak) {
+          peak = amp;
+        }
+      }
+
+      if (peak > VOICE_THRESHOLD) {
+        Serial.print("Voice detected! Peak level: ");
+        Serial.println(peak);
+        triggered = true;
+      }
+    }
+  }
+
+  i2s_driver_uninstall(MIC_I2S_PORT);
+  return triggered;
+}
+
+// ============================================================
+// RECORD AUDIO
+// ============================================================
+
+void recordAudio() {
+  Serial.println("\n======================");
+  Serial.println("RECORDING...");
+  Serial.println("======================");
+
+  digitalWrite(LED_PIN, HIGH);
+  showFace("listening", "Listening...");
+
+  setupI2SMic();
+
+  size_t bytesRead = 0;
+  esp_err_t result = i2s_read(
+    MIC_I2S_PORT,
+    audioBuffer,
+    AUDIO_BUFFER_SZ,
+    &bytesRead,
+    portMAX_DELAY
+  );
+
+  if (result == ESP_OK) {
+    Serial.print("Recorded bytes: ");
+    Serial.println(bytesRead);
+  } else {
+    Serial.print("Microphone read error: ");
+    Serial.println(result);
+  }
+
+  i2s_driver_uninstall(MIC_I2S_PORT);
+  digitalWrite(LED_PIN, LOW);
+  Serial.println("Recording finished.");
+}
+
+// ============================================================
+// SPEAKER SETUP
+// ============================================================
+
+void setupI2SSpeaker() {
+  Serial.println("Starting MAX98357A...");
+
+  i2s_config_t config = {
+    .mode = (i2s_mode_t)(I2S_MODE_MASTER | I2S_MODE_TX),
+    .sample_rate = SAMPLE_RATE,
+    .bits_per_sample = I2S_BITS_PER_SAMPLE_16BIT,
+    .channel_format = I2S_CHANNEL_FMT_RIGHT_LEFT,
+    .communication_format = I2S_COMM_FORMAT_STAND_I2S,
+    .intr_alloc_flags = ESP_INTR_FLAG_LEVEL1,
+    .dma_buf_count = 4,
+    .dma_buf_len = 512,
+    .use_apll = false,
+    .tx_desc_auto_clear = true,
+    .fixed_mclk = 0
+  };
+
+  i2s_pin_config_t pins = {
+    .bck_io_num = SPK_BCLK,
+    .ws_io_num = SPK_LRC,
+    .data_out_num = SPK_DIN,
+    .data_in_num = I2S_PIN_NO_CHANGE
+  };
+
+  if (i2s_driver_install(SPK_I2S_PORT, &config, 0, NULL) != ESP_OK) {
+    Serial.println("Speaker driver failed!");
+    return;
+  }
+
+  if (i2s_set_pin(SPK_I2S_PORT, &pins) != ESP_OK) {
+    Serial.println("Speaker pin setup failed!");
+    return;
+  }
+
+  Serial.println("MAX98357A ready.");
+}
+
+// ============================================================
+// GEMINI API
+// ============================================================
+
+String askGemini(String userText) {
+  showFace("thinking", "Thinking...");
+  Serial.println("\nConnecting to Gemini...");
+
+  WiFiClientSecure client;
+  client.setInsecure();
+  client.setTimeout(15000);
+
+  const char* host = "generativelanguage.googleapis.com";
+
+  if (!client.connect(host, 443)) {
+    Serial.println("Gemini connection FAILED!");
+    return "Connection failed";
+  }
+
+  Serial.println("Gemini connected.");
+
+  DynamicJsonDocument requestDoc(4096);
+  JsonArray contents = requestDoc.createNestedArray("contents");
+  JsonObject content = contents.createNestedObject();
+  content["role"] = "user";
+
+  JsonArray parts = content.createNestedArray("parts");
+  JsonObject part = parts.createNestedObject();
+
+  String prompt =
+    "You are a friendly, concise AI desktop companion. "
+    "Answer naturally and keep your response under 25 words.\n\n" +
+    userText;
+
+  part["text"] = prompt;
+
+  JsonObject generationConfig = requestDoc.createNestedObject("generationConfig");
+  generationConfig["temperature"] = 0.7;
+  generationConfig["maxOutputTokens"] = 80;
+
+  String requestBody;
+  serializeJson(requestDoc, requestBody);
+
+  Serial.println("Sending request...");
+
+  String endpoint = "/v1beta/models/" + String(GEMINI_MODEL) + ":generateContent";
+
+  client.println("POST " + endpoint + " HTTP/1.1");
+  client.println("Host: generativelanguage.googleapis.com");
+  client.println("Content-Type: application/json");
+  client.println("x-goog-api-key: " + String(GEMINI_API_KEY));
+  client.println("Content-Length: " + String(requestBody.length()));
+  client.println("Connection: close");
+  client.println();
+  client.print(requestBody);
+
+  String statusLine = client.readStringUntil('\n');
+  statusLine.trim();
+  Serial.println("HTTP:");
+  Serial.println(statusLine);
+
+  while (client.connected()) {
+    String line = client.readStringUntil('\n');
+    if (line == "\r" || line.length() == 0) {
+      break;
+    }
+  }
+
+  String response = client.readString();
+  Serial.println("\nGemini response:");
+  Serial.println(response);
+
+  DynamicJsonDocument responseDoc(8192);
+  DeserializationError error = deserializeJson(responseDoc, response);
+
+  if (error) {
+    Serial.println("JSON parsing failed!");
+    return "JSON error";
+  }
+
+  if (responseDoc["error"].is<JsonObject>()) {
+    String errorMessage = responseDoc["error"]["message"].as<String>();
+    Serial.println("\nGEMINI ERROR:");
+    Serial.println(errorMessage);
+    return "Gemini error";
+  }
+
+  String reply =
+    responseDoc["candidates"][0]["content"]["parts"][0]["text"].as<String>();
+
+  if (reply.length() == 0) {
+    Serial.println("Gemini returned no text.");
+    return "No response";
+  }
+
+  Serial.println("\nAI:");
+  Serial.println(reply);
+
+  return reply;
+}
+
+// ============================================================
+// WIFI
+// ============================================================
+
+void connectWiFi() {
+  showFace("idle", "Connecting WiFi...");
+  Serial.println("\nConnecting to WiFi...");
+  Serial.print("SSID: ");
+  Serial.println(WIFI_SSID);
+
+  WiFi.mode(WIFI_STA);
+  WiFi.begin(WIFI_SSID, WIFI_PASS);
+
+  int attempts = 0;
+  while (WiFi.status() != WL_CONNECTED) {
+    delay(500);
+    Serial.print(".");
+    attempts++;
+
+    if (attempts > 40) {
+      Serial.println("\nWiFi connection FAILED!");
+      showFace("idle", "WiFi Failed");
+      return;
+    }
+  }
+
+  Serial.println("\nWiFi connected!");
+  Serial.print("IP address: ");
+  Serial.println(WiFi.localIP());
+}
+
+// ============================================================
+// SETUP
+// ============================================================
+
+void setup() {
+  Serial.begin(115200);
+  delay(1000);
+
+  Serial.println("\n================================");
+  Serial.println(" ESP32 AI COMPANION");
+  Serial.println(" ESP32 DEVKIT V1");
+  Serial.println("================================");
+
+  pinMode(BOOT_BTN_PIN, INPUT_PULLUP);
+  pinMode(LED_PIN, OUTPUT);
+  digitalWrite(LED_PIN, LOW);
+
+  initOLED();
+  showFace("idle", "Starting...");
+
+  connectWiFi();
+
+  Serial.println("Allocating audio buffer...");
+  audioBuffer = (uint8_t*)malloc(AUDIO_BUFFER_SZ);
+
+  if (audioBuffer == nullptr) {
+    Serial.println("ERROR: Audio buffer allocation failed!");
+    showFace("idle", "Memory Error");
+    while (true) {
+      delay(1000);
+    }
+  }
+
+  Serial.print("Audio buffer allocated: ");
+  Serial.print(AUDIO_BUFFER_SZ);
+  Serial.println(" bytes");
+
+  showFace("idle", "Speak or BOOT");
+
+  Serial.println("\n================================");
+  Serial.println("READY!");
+  Serial.println("Speak into mic or press BOOT.");
+  Serial.println("================================");
+}
+
+// ============================================================
+// LOOP
+// ============================================================
+
+void loop() {
+  if (waitForVoiceOrButton()) {
+    recordAudio();
+
+    String reply = askGemini("Give me a quick positive thought for today.");
+
+    digitalWrite(LED_PIN, HIGH);
+    showFace("speaking", "Gemini replied!");
+
+    Serial.println("\n================================");
+    Serial.println("GEMINI ANSWER:");
+    Serial.println(reply);
+    Serial.println("================================");
+
+    setupI2SSpeaker();
+    delay(1000);
+    i2s_driver_uninstall(SPK_I2S_PORT);
+
+    digitalWrite(LED_PIN, LOW);
+    showFace("idle", "Speak or BOOT");
+
+    delay(1000);
+  }
+}
